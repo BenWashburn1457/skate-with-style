@@ -21,13 +21,13 @@ hole_d = 3.0;          // mounting hole diameter
 hole_inset = 2.5;      // hole CENTER to the nearest PCB edge (1 mm edge gap + 1.5 mm hole radius)
 
 /* ---- Component heights above/below the PCB ---- */
-top_clear = 20;        // deck-side: tallest part (ESP32 is ~17.5 incl. pins) plus margin
-bot_clear = 8;         // ground-side: solder joints, header pins, LIS3DH
+top_clear = 10;        // deck-side: space between the PCB and the box ceiling for components
+bot_clear = 10;        // ground-side: space between the PCB and the lid for components
 
 /* ---- Box ---- */
 wall = 2.4;  top_t = 2.4;  lid_t = 2.4;
 clr = 1.0;             // gap between the PCB edge and the wall
-post_d = 7;  screw_d = 3.4;  screw_head_d = 6.2;
+post_d = 7.4;  screw_d = 3.4;  screw_head_d = 6.2;
 pilot_d = 2.6;  pilot_depth = 10;     // screw bites this far into the body post
 
 /* ---- Cable openings ---- */
@@ -49,7 +49,7 @@ hy = pcb_w / 2 - hole_inset;
 posts = [[hx, hy], [hx, -hy], [inner_l - hx, hy], [inner_l - hx, -hy]];
 
 screw_len = lid_t + bot_clear + pcb_t + pilot_depth;
-echo(str("Use M3 screws about ", screw_len, " mm long (round up to the next size, e.g. M3x20)"));
+echo(str("Use M3 screws about ", screw_len, " mm long (round up to the next size, e.g. M3x25)"));
 
 module bx(x1, x2, y1, y2, z1, z2) {
   translate([min(x1, x2), min(y1, y2), z1]) cube([abs(x2 - x1), abs(y2 - y1), z2 - z1]);

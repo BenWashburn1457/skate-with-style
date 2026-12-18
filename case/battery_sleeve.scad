@@ -16,7 +16,7 @@
 lay_flat = true;
 
 /* ---- Power bank (mm) ---- */
-bat_l = 153;  bat_w = 72;  bat_t = 27.5;
+bat_l = 153;  bat_w = 72;  bat_t = 21;
 
 /* ---- Fit ---- */
 side_clr  = 0.7;    // clearance each side

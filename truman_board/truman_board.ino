@@ -15,6 +15,7 @@
 //   AURORA   - flowing green/teal/purple northern lights, faster with motion
 //   METER    - level meter filling from tail to nose with peak hold
 //   STORM    - dark clouds with lightning; landings and hard riding call bolts
+//   COLOR    - one solid color picked from a spectrum on the phone (http://192.168.4.1/color)
 // RIDE, CARVE, AIR, FIRE, METER and STORM drop into a slow breathing rainbow when the board sits still.
 
 #include <FastLED.h>
@@ -94,12 +95,13 @@ static_assert(NOSE_END < NUM_LEDS, "Zone ranges must fit inside NUM_LEDS");
 enum Mode {
   MODE_RIDE, MODE_CARVE, MODE_AIR, MODE_PARTY,
   MODE_FIRE, MODE_REDBLUE, MODE_ROAD, MODE_STARS,
-  MODE_OCEAN, MODE_AURORA, MODE_METER, MODE_STORM,
+  hlMODE_OCEAN, MODE_AURORA, MODE_METER, MODE_STORM,
+  MODE_COLOR,
   NUM_MODES
 };
-const uint8_t MODE_HUES[NUM_MODES] = { 96, 160, 200, 40, 10, 0, 32, 150, 135, 115, 64, 185 };  // flash color per mode
+const uint8_t MODE_HUES[NUM_MODES] = { 96, 160, 200, 40, 10, 0, 32, 150, 135, 115, 64, 185, 70 };  // flash color per mode
 const char *const MODE_NAMES[NUM_MODES] = {
-  "Ride", "Carve", "Air", "Party", "Fire", "The Fuzz", "Road", "Stars", "Ocean", "Aurora", "Meter", "Storm"
+  "Ride", "Carve", "Air", "Party", "Fire", "The Fuzz", "Road", "Stars", "Ocean", "Aurora", "Meter", "Storm", "Color"
 };
 
 CRGB leds[NUM_LEDS];
@@ -119,6 +121,8 @@ uint32_t stillStart = 0;
 
 // UI state
 Mode mode = MODE_RIDE;
+bool lightsOff = false;            // true = strip dark (board stays on and reachable by phone)
+uint8_t customR = 0, customG = 200, customB = 255;   // color for MODE_COLOR (set from /color)
 uint32_t modeFlashStart = 0;
 uint32_t lastTap = 0;
 
@@ -455,6 +459,11 @@ static bool usesIdle(Mode m) {
 }
 
 void render(uint32_t now, float dt) {
+  if (lightsOff) {                                        // phone "Lights off" button
+    fill_solid(leds, NUM_LEDS, CRGB::Black);
+    return;
+  }
+
   // Mode change confirmation: whole strip flashes the mode's color and fades
   uint32_t since = now - modeFlashStart;
   if (modeFlashStart && since < MODE_FLASH_MS) {
@@ -479,6 +488,7 @@ void render(uint32_t now, float dt) {
     case MODE_AURORA:  renderNoise(dt, auroraPal);   break;
     case MODE_METER:   renderMeter(dt);              break;
     case MODE_STORM:   renderStorm(now);             break;
+    case MODE_COLOR:   fill_solid(leds, NUM_LEDS, CRGB(customR, customG, customB)); break;
     default: break;
   }
 }
@@ -499,14 +509,25 @@ const char PAGE[] PROGMEM = R"rawliteral(
   button{padding:22px 8px;font-size:1.1rem;border:0;border-radius:14px;background:#2a2a2a;color:#eee}
   button.on{background:#00b894;color:#001}
   input[type=range]{width:100%;margin:10px 0 30px}
+  #off{width:100%;margin-bottom:14px;background:#5a2020}
+  #off.isoff{background:#d63031;color:#fff}
+  a.btn{display:block;padding:18px 8px;margin-bottom:14px;font-size:1.1rem;border-radius:14px;
+        background:#2a2a2a;color:#eee;text-decoration:none}
 </style></head><body>
 <h1>Truman's Board</h1>
+<button id="off" onclick="toggleOff()">Lights off</button>
+<a class="btn" href="/color">Pick a custom color</a>
 <div id="modes"></div>
 <div>Brightness</div>
 <input id="b" type="range" min="10" max="255" oninput="set('bright='+this.value)">
 <script>
-let built=false;
+let built=false, isOff=false;
+function toggleOff(){set('off='+(isOff?0:1));}
 function show(s){
+  isOff=!!s.off;
+  const ob=document.getElementById('off');
+  ob.className=isOff?'isoff':'';
+  ob.textContent=isOff?'Lights are OFF - tap to turn on':'Lights off';
   const box=document.getElementById('modes');
   if(!built){
     s.names.forEach((n,i)=>{
@@ -515,7 +536,7 @@ function show(s){
     });
     built=true;
   }
-  s.names.forEach((n,i)=>document.getElementById('m'+i).className=(s.mode==i)?'on':'');
+  s.names.forEach((n,i)=>document.getElementById('m'+i).className=(!isOff&&s.mode==i)?'on':'');
   document.getElementById('b').value=s.bright;
 }
 function set(q){fetch('/set?'+q).then(r=>r.json()).then(show);}
@@ -523,18 +544,91 @@ set('');
 </script></body></html>
 )rawliteral";
 
+// Second page: pick one solid color from a spectrum (hue left-right, white at top, black at bottom)
+const char PAGE_COLOR[] PROGMEM = R"rawliteral(
+<!DOCTYPE html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Truman's Board - Color</title>
+<style>
+  body{font-family:system-ui,sans-serif;background:#111;color:#eee;margin:0;padding:20px;text-align:center}
+  h1{font-size:1.4rem;margin:0 0 16px}
+  canvas{width:100%;height:300px;border-radius:14px;touch-action:none;display:block}
+  #sw{height:50px;border-radius:14px;margin:14px 0;background:#00c8ff}
+  .row{display:grid;grid-template-columns:repeat(5,1fr);gap:8px;margin-bottom:14px}
+  .row button{height:44px;border:0;border-radius:10px}
+  a.btn{display:block;padding:18px 8px;margin-top:14px;font-size:1.1rem;border-radius:14px;
+        background:#2a2a2a;color:#eee;text-decoration:none}
+  input[type=range]{width:100%;margin:10px 0 20px}
+</style></head><body>
+<h1>Pick a color</h1>
+<canvas id="c" width="360" height="300"></canvas>
+<div id="sw"></div>
+<div class="row" id="presets"></div>
+<div>Brightness</div>
+<input id="b" type="range" min="10" max="255" oninput="fetch('/set?bright='+this.value)">
+<a class="btn" href="/">Back to modes</a>
+<script>
+const c=document.getElementById('c'),x=c.getContext('2d'),sw=document.getElementById('sw');
+for(let i=0;i<c.width;i++){
+  const g=x.createLinearGradient(0,0,0,c.height);
+  g.addColorStop(0,'#fff');g.addColorStop(0.5,'hsl('+(i/c.width*360)+',100%,50%)');g.addColorStop(1,'#000');
+  x.fillStyle=g;x.fillRect(i,0,1,c.height);
+}
+let last=0,timer=null;
+function send(r,g,b){
+  sw.style.background='rgb('+r+','+g+','+b+')';
+  const url='/set?r='+r+'&g='+g+'&b='+b,now=Date.now();
+  clearTimeout(timer);
+  if(now-last>80){last=now;fetch(url);}
+  else timer=setTimeout(()=>{last=Date.now();fetch(url);},90);
+}
+function pick(e){
+  const rc=c.getBoundingClientRect();
+  const px=Math.min(c.width-1,Math.max(0,Math.floor((e.clientX-rc.left)*c.width/rc.width)));
+  const py=Math.min(c.height-1,Math.max(0,Math.floor((e.clientY-rc.top)*c.height/rc.height)));
+  const d=x.getImageData(px,py,1,1).data;send(d[0],d[1],d[2]);
+}
+let down=false;
+c.addEventListener('pointerdown',e=>{down=true;c.setPointerCapture(e.pointerId);pick(e);});
+c.addEventListener('pointermove',e=>{if(down)pick(e);});
+c.addEventListener('pointerup',()=>{down=false;});
+[[255,255,255],[255,0,0],[255,100,0],[255,220,0],[0,255,0],
+ [0,255,200],[0,120,255],[0,0,255],[160,0,255],[255,0,140]].forEach(v=>{
+  const b=document.createElement('button');
+  b.style.background='rgb('+v+')';b.onclick=()=>send(v[0],v[1],v[2]);
+  document.getElementById('presets').appendChild(b);
+});
+fetch('/set').then(r=>r.json()).then(s=>{document.getElementById('b').value=s.bright;});
+</script></body></html>
+)rawliteral";
+
 void handleRoot() { server.send_P(200, "text/html", PAGE); }
+void handleColor() { server.send_P(200, "text/html", PAGE_COLOR); }
 
 void handleSet() {
   if (server.hasArg("mode")) {
     int m = server.arg("mode").toInt();
-    if (m >= 0 && m < NUM_MODES) setMode((Mode)m, millis());
+    if (m >= 0 && m < NUM_MODES) {
+      setMode((Mode)m, millis());
+      lightsOff = false;                                  // picking a mode turns the lights back on
+    }
+  }
+  if (server.hasArg("r") && server.hasArg("g") && server.hasArg("b")) {
+    customR = constrain(server.arg("r").toInt(), 0, 255);
+    customG = constrain(server.arg("g").toInt(), 0, 255);
+    customB = constrain(server.arg("b").toInt(), 0, 255);
+    if (mode != MODE_COLOR) setMode(MODE_COLOR, millis());   // one confirmation flash, none while dragging
+    lightsOff = false;
+  }
+  if (server.hasArg("off")) {
+    lightsOff = server.arg("off").toInt() != 0;
+    Serial.printf("Lights %s\n", lightsOff ? "off" : "on");
   }
   if (server.hasArg("bright")) {
     brightness = constrain(server.arg("bright").toInt(), 10, 255);
     FastLED.setBrightness(brightness);
   }
-  String json = String("{\"mode\":") + (int)mode + ",\"bright\":" + brightness + ",\"names\":[";
+  String json = String("{\"mode\":") + (int)mode + ",\"bright\":" + brightness + ",\"off\":" + (lightsOff ? 1 : 0) + ",\"names\":[";
   for (int i = 0; i < NUM_MODES; i++) {
     if (i) json += ",";
     json += String("\"") + MODE_NAMES[i] + "\"";
@@ -559,6 +653,7 @@ void startWeb() {
   WiFi.mode(WIFI_AP);
   WiFi.softAP(AP_SSID, AP_PASSWORD);
   server.on("/", handleRoot);
+  server.on("/color", handleColor);
   server.on("/set", handleSet);
   server.begin();
   Serial.printf("Wi-Fi: join \"%s\", then open http://%s\n", AP_SSID, WiFi.softAPIP().toString().c_str());
