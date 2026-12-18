@@ -2,18 +2,28 @@
 // Board: ESP32 Dev Module (Arduino IDE)
 // Libraries: FastLED, Adafruit LIS3DH, Adafruit Unified Sensor (+ Adafruit BusIO)
 //
-// Modes (double-tap the deck to cycle):
-//   0 RIDE   - chase that speeds up and brightens with vibration/motion
-//   1 CARVE  - the side you lean toward glows brighter and shifts color
-//   2 AIR    - sparkles while airborne, shockwave ring on landing
-//   3 PARTY  - plain rainbow with sparkles (no sensor needed)
-// Any mode except PARTY drops into a slow breathing rainbow when the board sits still.
+// Modes (pick them on the phone page; optional double-tap to cycle):
+//   RIDE     - chase that speeds up and brightens with vibration/motion
+//   CARVE    - the side you lean toward glows brighter and shifts color
+//   AIR      - sparkles while airborne, shockwave ring on landing
+//   PARTY    - plain rainbow with sparkles (no sensor needed)
+//   FIRE     - flames burning from the nose and tail, taller the harder you ride
+//   THE FUZZ - alternating red and blue side strobes (no sensor needed)
+//   ROAD     - white nose, red tail that goes bright when you brake, amber sides
+//   STARS    - twinkling stars, more of them the faster you go
+//   OCEAN    - flowing blue-green waves, faster with motion
+//   AURORA   - flowing green/teal/purple northern lights, faster with motion
+//   METER    - level meter filling from tail to nose with peak hold
+//   STORM    - dark clouds with lightning; landings and hard riding call bolts
+// RIDE, CARVE, AIR, FIRE, METER and STORM drop into a slow breathing rainbow when the board sits still.
 
 #include <FastLED.h>
 #include <Wire.h>
 #include <Adafruit_LIS3DH.h>
 #include <Adafruit_Sensor.h>
 #include <math.h>
+#include <WiFi.h>
+#include <WebServer.h>
 
 // ======================= SETTINGS =======================
 
@@ -25,8 +35,8 @@
 
 // ---- Strip ----
 #define NUM_LEDS       84     // PLACEHOLDER - total LEDs around the loop
-#define BRIGHTNESS     120    // 0-255 global brightness
-#define MAX_MILLIAMPS  2000   // power cap for the LEDs (power bank is 3A, ESP32 needs ~0.25A)
+#define BRIGHTNESS     200    // 0-255 starting brightness (the phone slider goes to 255)
+#define MAX_MILLIAMPS  3000   // power cap for the LEDs (bank is 3A; ESP32 + Wi-Fi need ~0.4A)
 
 // ---- Zones (inclusive index ranges around the loop) ----
 // PLACEHOLDERS. Number the LEDs from one corner and edit after the strip is cut.
@@ -39,6 +49,8 @@
 #define NOSE_START     74
 #define NOSE_END       83
 static_assert(NOSE_END < NUM_LEDS, "Zone ranges must fit inside NUM_LEDS");
+#define NOSE_C ((NOSE_START + NOSE_END) / 2)   // middle LED of the nose
+#define TAIL_C ((TAIL_START + TAIL_END) / 2)   // middle LED of the tail
 
 // ---- Sensor orientation ----
 // Lean is measured from gravity along one axis. That axis must point ACROSS the board
@@ -46,6 +58,10 @@ static_assert(NOSE_END < NUM_LEDS, "Zone ranges must fit inside NUM_LEDS");
 // Flip LEAN_SIGN if leaning left lights the right side.
 #define LEAN_USE_Y     0
 #define LEAN_SIGN      1
+// The ROAD mode brake light uses the axis ALONG the board (the other horizontal axis).
+// Flip LONG_SIGN if the tail lights up when you speed up instead of when you brake.
+#define LONG_SIGN      1
+#define BRAKE_G        0.12f   // deceleration (g) that turns on the brake light
 
 // ---- Tuning (adjust after a real ride) ----
 #define LEAN_MAX_DEG     25.0f   // lean angle that counts as "full" lean
@@ -55,17 +71,34 @@ static_assert(NOSE_END < NUM_LEDS, "Zone ranges must fit inside NUM_LEDS");
 #define AIR_G             0.45f  // total accel below this = unloaded
 #define AIR_MIN_MS          60   // must stay unloaded this long to count as airborne
 #define LAND_FX_MS         800   // length of the landing shockwave
-#define CLICK_THRESHOLD     15   // tap sensitivity at +/-8g: lower = more sensitive
-#define TAP_COOLDOWN_MS    600   // ignore taps this soon after one
+#define TAP_JERK_G        0.50f  // sudden change in accel (g) that counts as a tap: lower = more sensitive
+#define TAP_DEBOUNCE_MS     70   // ignore ringing right after a tap
+#define TAP_WINDOW_MS      450   // second tap must come within this time of the first
+#define TAP_MAX_MOTION    0.15f  // only accept taps when the board is fairly calm (not riding)
+#define TAP_COOLDOWN_MS    600   // ignore taps this soon after a mode change
 #define MODE_FLASH_MS      600   // color flash that confirms a mode change
 
-#define SENSOR_MS           10   // 100 Hz sensor reads
+#define SENSOR_MS            5   // 200 Hz sensor reads (sensor runs at 400 Hz)
 #define FRAME_MS            16   // about 60 fps
+
+// ---- Phone control (Wi-Fi hotspot made by the board) ----
+// Join this network on the phone, then open http://192.168.4.1
+#define AP_SSID        "Truman-Board"
+#define AP_PASSWORD    "ChangeMe1234"   // PLACEHOLDER - at least 8 characters. Change before gifting.
+#define ENABLE_TAP_MODE  0   // 1 = also allow double-tap to change modes (unreliable while riding)
 
 // ========================================================
 
-enum Mode { MODE_RIDE, MODE_CARVE, MODE_AIR, MODE_PARTY, NUM_MODES };
-const uint8_t MODE_HUES[NUM_MODES] = { 96, 160, 200, 40 };  // flash color per mode
+enum Mode {
+  MODE_RIDE, MODE_CARVE, MODE_AIR, MODE_PARTY,
+  MODE_FIRE, MODE_REDBLUE, MODE_ROAD, MODE_STARS,
+  MODE_OCEAN, MODE_AURORA, MODE_METER, MODE_STORM,
+  NUM_MODES
+};
+const uint8_t MODE_HUES[NUM_MODES] = { 96, 160, 200, 40, 10, 0, 32, 150, 135, 115, 64, 185 };  // flash color per mode
+const char *const MODE_NAMES[NUM_MODES] = {
+  "Ride", "Carve", "Air", "Party", "Fire", "The Fuzz", "Road", "Stars", "Ocean", "Aurora", "Meter", "Storm"
+};
 
 CRGB leds[NUM_LEDS];
 Adafruit_LIS3DH lis = Adafruit_LIS3DH();
@@ -74,6 +107,9 @@ bool sensorOk = false;
 // Sensor-derived state
 float ax = 0, ay = 0, az = 1;      // g
 float motion = 0;                  // smoothed |total accel - 1g|
+float jerk = 0;                    // change in total accel since the last sample
+float longG = 0;                   // acceleration along the board (negative = braking), tilt removed
+bool  calm = true;                 // was the board calm just before this sample?
 float leanDeg = 0;                 // smoothed lean angle, positive = right
 bool  airborne = false;
 uint32_t airStart = 0, takeoffTime = 0, landTime = 0, airtimeMs = 0;
@@ -106,6 +142,12 @@ void updateSensor(uint32_t now) {
 
   float m = sqrtf(ax * ax + ay * ay + az * az);
 
+  // Tap detection inputs, taken before this sample changes the smoothed motion
+  static float lastM = 1.0f;
+  jerk = fabsf(m - lastM);
+  lastM = m;
+  calm = motion < TAP_MAX_MOTION;
+
   // Motion: how far total acceleration is from plain 1g, smoothed
   float raw = fabsf(m - 1.0f);
   motion += 0.15f * (raw - motion);
@@ -114,6 +156,12 @@ void updateSensor(uint32_t now) {
   float lat = LEAN_USE_Y ? ay : ax;
   float angle = LEAN_SIGN * atan2f(lat, fabsf(az)) * 57.29578f;
   leanDeg += 0.15f * (angle - leanDeg);
+
+  // Acceleration along the board. A slow average is subtracted so hills/pitch don't count.
+  static float lngSlow = 0;
+  float lng = LONG_SIGN * (LEAN_USE_Y ? ax : ay);
+  lngSlow += 0.002f * (lng - lngSlow);
+  longG += 0.1f * ((lng - lngSlow) - longG);
 
   // Airborne: total accel near zero for a few samples
   if (m < AIR_G) {
@@ -140,18 +188,34 @@ void updateSensor(uint32_t now) {
   }
 }
 
-void nextMode(uint32_t now) {
-  mode = (Mode)((mode + 1) % NUM_MODES);
+void setMode(Mode m, uint32_t now) {
+  mode = m;
   modeFlashStart = now;
   Serial.printf("Mode -> %d\n", (int)mode);
 }
 
+void nextMode(uint32_t now) {
+  setMode((Mode)((mode + 1) % NUM_MODES), now);
+}
+
+// Software double-tap: two sudden accel spikes within TAP_WINDOW_MS, while the board is calm.
 void checkDoubleTap(uint32_t now) {
-  if (digitalRead(INT_PIN) == HIGH) {
-    uint8_t src = lis.getClick();             // reading clears the latched interrupt
-    if ((src & 0x20) && now - lastTap > TAP_COOLDOWN_MS) {   // bit 5 = double click
+  static uint32_t firstTap = 0, lastSpike = 0;
+
+  if (firstTap && now - firstTap > TAP_WINDOW_MS) firstTap = 0;    // first tap timed out
+  if (airborne) return;
+
+  if (jerk > TAP_JERK_G && now - lastSpike > TAP_DEBOUNCE_MS) {
+    lastSpike = now;
+    Serial.printf("Spike: jerk %.2f g  calm=%d\n", jerk, (int)calm);
+    if (!calm) return;                                             // riding vibration, ignore
+
+    if (firstTap && now - lastTap > TAP_COOLDOWN_MS) {
+      firstTap = 0;
       lastTap = now;
       nextMode(now);
+    } else if (!firstTap) {
+      firstTap = now;
     }
   }
 }
@@ -241,6 +305,153 @@ void renderIdle(uint32_t now) {
   fadeToBlackBy(leds, NUM_LEDS, 255 - br);
 }
 
+// Distance (in LEDs) from this LED to the nearest end of the board (nose or tail)
+static int endDist(int i) {
+  int a = circDist(i, NOSE_C), b = circDist(i, TAIL_C);
+  return a < b ? a : b;
+}
+
+// FIRE: Fire2012-style flames that start at the nose and tail and burn toward the sides.
+void renderFire() {
+  static uint8_t heat[NUM_LEDS / 2 + 2];
+  static int H = 0;                                       // number of heat cells needed
+  if (!H) {
+    for (int i = 0; i < NUM_LEDS; i++) { int d = endDist(i) + 1; if (d > H) H = d; }
+  }
+  float mn = constrain(motion / MOTION_FULL, 0.0f, 1.0f);
+  int cooling = 20 - (int)(8 * mn);                       // harder riding = taller flames
+  uint8_t sparking = 90 + (uint8_t)(140 * mn);
+
+  for (int k = 0; k < H; k++) heat[k] = qsub8(heat[k], random8(0, ((cooling * 10) / H) + 2));
+  for (int k = H - 1; k >= 2; k--) heat[k] = (heat[k - 1] + heat[k - 2] + heat[k - 2]) / 3;
+  if (random8() < sparking) {
+    int y = random8(3);
+    heat[y] = qadd8(heat[y], random8(160, 255));
+  }
+  for (int i = 0; i < NUM_LEDS; i++) leds[i] = HeatColor(heat[endDist(i)]);
+}
+
+// THE FUZZ: alternating side strobes
+void renderRedBlue(uint32_t now) {
+  uint32_t t = now % 600;
+  bool flash = (t % 100) < 50;
+  bool leftPhase = t < 300;
+  CRGB c = leftPhase ? CRGB::Red : CRGB::Blue;
+  fill_solid(leds, NUM_LEDS, CRGB::Black);
+  if (flash) {
+    fillZone(leftPhase ? LEFT_START : RIGHT_START, leftPhase ? LEFT_END : RIGHT_END, c);
+    fillZone(NOSE_START, NOSE_END, c);
+    fillZone(TAIL_START, TAIL_END, c);
+  }
+}
+
+// ROAD: white headlight, amber sides, red tail that brightens (and strobes if hard) when braking
+void renderRoad(uint32_t now) {
+  fill_solid(leds, NUM_LEDS, CRGB(40, 18, 0));
+  fillZone(NOSE_START, NOSE_END, CRGB(220, 220, 200));
+  bool brake = longG < -BRAKE_G;
+  bool hard  = longG < -2 * BRAKE_G;
+  uint8_t v = 70;
+  if (brake) v = 255;
+  if (hard && ((now / 60) % 2)) v = 0;                    // strobe on hard braking
+  fillZone(TAIL_START, TAIL_END, CRGB(v, 0, 0));
+}
+
+// STARS: random twinkles, more of them the faster you go
+void renderStars() {
+  float mn = constrain(motion / MOTION_FULL, 0.0f, 1.0f);
+  fadeToBlackBy(leds, NUM_LEDS, 18);
+  uint8_t chance = 25 + (uint8_t)(200 * mn);
+  if (random8() < chance) leds[random16(NUM_LEDS)] = CHSV(random8(130, 200), random8(0, 150), 255);
+  if (random8() < chance / 2) leds[random16(NUM_LEDS)] = CRGB::White;
+}
+
+// OCEAN / AURORA: noise flowing through a color palette, faster with motion
+CRGBPalette16 oceanPal = OceanColors_p;
+DEFINE_GRADIENT_PALETTE(aurora_gp) {
+    0,   0,   0,   0,
+   80,   0, 200,  90,
+  160,   0, 150, 210,
+  255, 130,   0, 220
+};
+CRGBPalette16 auroraPal(aurora_gp);
+
+void renderNoise(float dt, const CRGBPalette16 &pal) {
+  static float zf = 0;
+  float mn = constrain(motion / MOTION_FULL, 0.0f, 1.0f);
+  zf += dt * (150.0f + 1200.0f * mn);
+  uint16_t z = (uint16_t)(uint32_t)zf;
+  for (int i = 0; i < NUM_LEDS; i++) {
+    uint8_t n = inoise8(i * 25, z);
+    uint8_t idx = qsub8(n, 16);
+    idx = qadd8(idx, scale8(idx, 39));
+    leds[i] = ColorFromPalette(pal, idx, 255, LINEARBLEND);
+  }
+}
+
+// METER: level bar from tail to nose (green -> red) with a falling peak marker
+void renderMeter(float dt) {
+  static float level = 0, peak = 0;
+  float mn = constrain(motion / MOTION_FULL, 0.0f, 1.0f);
+  level += 0.25f * (mn - level);
+  if (level > peak) peak = level;
+  else { peak -= 0.3f * dt; if (peak < 0) peak = 0; }
+
+  int maxD = NUM_LEDS / 2;
+  int lit = (int)(level * maxD);
+  int pk  = (int)(peak * maxD);
+  for (int i = 0; i < NUM_LEDS; i++) {
+    int d = circDist(i, TAIL_C);
+    if (d == pk && pk > 0) leds[i] = CRGB::White;
+    else if (d <= lit && lit > 0) leds[i] = CHSV(96 - (uint8_t)(96 * d / maxD), 255, 255);
+    else leds[i] = CRGB::Black;
+  }
+}
+
+// STORM: dark moving clouds with lightning. Landings and hard riding call bolts.
+void renderStorm(uint32_t now) {
+  static uint32_t boltUntil = 0, nextBolt = 0, seenLand = 0;
+  static int boltC = 0, boltW = 10;
+  float mn = constrain(motion / MOTION_FULL, 0.0f, 1.0f);
+
+  for (int i = 0; i < NUM_LEDS; i++) {
+    uint8_t n = inoise8(i * 20, now / 12);
+    leds[i] = CHSV(170 + (n >> 5), 255, 12 + (n >> 3));
+  }
+
+  bool newLanding = landTime && landTime != seenLand;
+  if (newLanding || (now >= nextBolt && now >= boltUntil)) {
+    seenLand = landTime;
+    boltC = random16(NUM_LEDS);
+    boltW = 6 + random8(14);
+    boltUntil = now + 120 + random8(160);
+    nextBolt = now + 400 + random16(3500 - (uint16_t)(2800 * mn));
+  }
+
+  if (now < boltUntil) {
+    if (random8() < 180) {                                // flicker
+      for (int k = -boltW / 2; k <= boltW / 2; k++) {
+        int idx = (boltC + k + NUM_LEDS) % NUM_LEDS;
+        uint8_t v = 255 - (uint8_t)(abs(k) * 255 / (boltW / 2 + 1));
+        leds[idx] = CHSV(170, 60, v);
+      }
+    }
+    for (int i = 0; i < NUM_LEDS; i++) leds[i] += CRGB(10, 10, 30);   // sky lights up
+  }
+}
+
+// Modes where the idle breathing rainbow takes over when the board sits still.
+// The others (party, red/blue, road, ambient scenes) look right even when stopped.
+static bool usesIdle(Mode m) {
+  switch (m) {
+    case MODE_RIDE: case MODE_CARVE: case MODE_AIR:
+    case MODE_FIRE: case MODE_METER: case MODE_STORM:
+      return true;
+    default:
+      return false;
+  }
+}
+
 void render(uint32_t now, float dt) {
   // Mode change confirmation: whole strip flashes the mode's color and fades
   uint32_t since = now - modeFlashStart;
@@ -250,7 +461,7 @@ void render(uint32_t now, float dt) {
     return;
   }
 
-  bool idle = stillStart && (now - stillStart > IDLE_MS) && mode != MODE_PARTY;
+  bool idle = stillStart && (now - stillStart > IDLE_MS) && usesIdle(mode);
   if (idle) { renderIdle(now); return; }
 
   switch (mode) {
@@ -258,8 +469,85 @@ void render(uint32_t now, float dt) {
     case MODE_CARVE: renderCarve();       break;
     case MODE_AIR:   renderAir(now);      break;
     case MODE_PARTY: renderParty(now);    break;
+    case MODE_FIRE:    renderFire();                 break;
+    case MODE_REDBLUE: renderRedBlue(now);           break;
+    case MODE_ROAD:    renderRoad(now);              break;
+    case MODE_STARS:   renderStars();                break;
+    case MODE_OCEAN:   renderNoise(dt, oceanPal);    break;
+    case MODE_AURORA:  renderNoise(dt, auroraPal);   break;
+    case MODE_METER:   renderMeter(dt);              break;
+    case MODE_STORM:   renderStorm(now);             break;
     default: break;
   }
+}
+
+// ---------- Phone control ----------
+
+WebServer server(80);
+int brightness = BRIGHTNESS;
+
+const char PAGE[] PROGMEM = R"rawliteral(
+<!DOCTYPE html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Truman's Board</title>
+<style>
+  body{font-family:system-ui,sans-serif;background:#111;color:#eee;margin:0;padding:20px;text-align:center}
+  h1{font-size:1.4rem;margin:0 0 20px}
+  #modes{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:20px}
+  button{padding:22px 8px;font-size:1.1rem;border:0;border-radius:14px;background:#2a2a2a;color:#eee}
+  button.on{background:#00b894;color:#001}
+  input[type=range]{width:100%;margin:10px 0 30px}
+</style></head><body>
+<h1>Truman's Board</h1>
+<div id="modes"></div>
+<div>Brightness</div>
+<input id="b" type="range" min="10" max="255" oninput="set('bright='+this.value)">
+<script>
+let built=false;
+function show(s){
+  const box=document.getElementById('modes');
+  if(!built){
+    s.names.forEach((n,i)=>{
+      const b=document.createElement('button');
+      b.id='m'+i;b.textContent=n;b.onclick=()=>set('mode='+i);box.appendChild(b);
+    });
+    built=true;
+  }
+  s.names.forEach((n,i)=>document.getElementById('m'+i).className=(s.mode==i)?'on':'');
+  document.getElementById('b').value=s.bright;
+}
+function set(q){fetch('/set?'+q).then(r=>r.json()).then(show);}
+set('');
+</script></body></html>
+)rawliteral";
+
+void handleRoot() { server.send_P(200, "text/html", PAGE); }
+
+void handleSet() {
+  if (server.hasArg("mode")) {
+    int m = server.arg("mode").toInt();
+    if (m >= 0 && m < NUM_MODES) setMode((Mode)m, millis());
+  }
+  if (server.hasArg("bright")) {
+    brightness = constrain(server.arg("bright").toInt(), 10, 255);
+    FastLED.setBrightness(brightness);
+  }
+  String json = String("{\"mode\":") + (int)mode + ",\"bright\":" + brightness + ",\"names\":[";
+  for (int i = 0; i < NUM_MODES; i++) {
+    if (i) json += ",";
+    json += String("\"") + MODE_NAMES[i] + "\"";
+  }
+  json += "]}";
+  server.send(200, "application/json", json);
+}
+
+void startWeb() {
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(AP_SSID, AP_PASSWORD);
+  server.on("/", handleRoot);
+  server.on("/set", handleSet);
+  server.begin();
+  Serial.printf("Wi-Fi: join \"%s\", then open http://%s\n", AP_SSID, WiFi.softAPIP().toString().c_str());
 }
 
 // ---------- Arduino ----------
@@ -278,26 +566,29 @@ void setup() {
   Wire.begin(SDA_PIN, SCL_PIN);
   if (lis.begin(0x18) || lis.begin(0x19)) {
     lis.setRange(LIS3DH_RANGE_8_G);
-    lis.setDataRate(LIS3DH_DATARATE_100_HZ);
-    // Double-tap on any axis. Time args are in sample periods at 100 Hz:
-    // limit 100 ms, latency 100 ms, window 500 ms.
-    lis.setClick(2, CLICK_THRESHOLD, 10, 10, 50);
+    lis.setDataRate(LIS3DH_DATARATE_400_HZ);   // fast enough to catch short tap spikes
     sensorOk = true;
     Serial.println("LIS3DH found");
   } else {
     Serial.println("LIS3DH NOT found - running PARTY mode only");
     mode = MODE_PARTY;
   }
+
+  startWeb();
 }
 
 void loop() {
   static uint32_t lastSensor = 0, lastFrame = 0;
   uint32_t now = millis();
 
+  server.handleClient();
+
   if (sensorOk && now - lastSensor >= SENSOR_MS) {
     lastSensor = now;
     updateSensor(now);
+#if ENABLE_TAP_MODE
     checkDoubleTap(now);
+#endif
   }
 
   if (now - lastFrame >= FRAME_MS) {
