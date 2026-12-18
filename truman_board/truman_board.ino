@@ -24,6 +24,7 @@
 #include <math.h>
 #include <WiFi.h>
 #include <WebServer.h>
+#include <ArduinoOTA.h>
 
 // ======================= SETTINGS =======================
 
@@ -85,6 +86,7 @@ static_assert(NOSE_END < NUM_LEDS, "Zone ranges must fit inside NUM_LEDS");
 // Join this network on the phone, then open http://192.168.4.1
 #define AP_SSID        "Truman-Board"
 #define AP_PASSWORD    "ChangeMe1234"   // PLACEHOLDER - at least 8 characters. Change before gifting.
+#define OTA_PASSWORD   "ChangeMeToo99"  // PLACEHOLDER - needed to upload new code over Wi-Fi. Change it.
 #define ENABLE_TAP_MODE  0   // 1 = also allow double-tap to change modes (unreliable while riding)
 
 // ========================================================
@@ -541,6 +543,18 @@ void handleSet() {
   server.send(200, "application/json", json);
 }
 
+void startOTA() {
+  ArduinoOTA.setHostname("truman-board");
+  ArduinoOTA.setPassword(OTA_PASSWORD);
+  ArduinoOTA.onStart([]() {
+    FastLED.clear(true);                                  // blank the strip during the upload
+    Serial.println("OTA update starting");
+  });
+  ArduinoOTA.onEnd([]() { Serial.println("OTA update done, rebooting"); });
+  ArduinoOTA.onError([](ota_error_t e) { Serial.printf("OTA error %u\n", (unsigned)e); });
+  ArduinoOTA.begin();
+}
+
 void startWeb() {
   WiFi.mode(WIFI_AP);
   WiFi.softAP(AP_SSID, AP_PASSWORD);
@@ -575,6 +589,7 @@ void setup() {
   }
 
   startWeb();
+  startOTA();
 }
 
 void loop() {
@@ -582,6 +597,7 @@ void loop() {
   uint32_t now = millis();
 
   server.handleClient();
+  ArduinoOTA.handle();
 
   if (sensorOk && now - lastSensor >= SENSOR_MS) {
     lastSensor = now;
