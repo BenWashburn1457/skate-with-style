@@ -9,7 +9,7 @@
 //   PARTY    - plain rainbow with sparkles (no sensor needed)
 //   FIRE     - flames burning from the nose and tail, taller the harder you ride
 //   THE FUZZ - alternating red and blue side strobes (no sensor needed)
-//   ROAD     - white nose, red tail that goes bright when you brake, amber sides
+//   ROAD     - white nose, red back 4 LEDs on each side (bright when you brake), amber sides
 //   STARS    - twinkling stars, more of them the faster you go
 //   OCEAN    - flowing blue-green waves, faster with motion
 //   AURORA   - flowing green/teal/purple northern lights, faster with motion
@@ -36,23 +36,28 @@
 #define SCL_PIN        22
 
 // ---- Strip ----
-#define NUM_LEDS       84     // PLACEHOLDER - total LEDs around the loop
+#define NUM_LEDS       72     // 31 left + 9 front + 32 right
 #define BRIGHTNESS     200    // 0-255 starting brightness (the phone slider goes to 255)
 #define MAX_MILLIAMPS  3000   // power cap for the LEDs (bank is 3A; ESP32 + Wi-Fi need ~0.4A)
 
 // ---- Zones (inclusive index ranges around the loop) ----
-// PLACEHOLDERS. Number the LEDs from one corner and edit after the strip is cut.
+// Wiring order: left side (back to front), nose, right side (front to back).
+// The loop closes from the last right LED back to LED 0, so the tail is the
+// back 4 LEDs of each side (at the start and the end of the strip).
 #define LEFT_START      0
-#define LEFT_END       33
-#define TAIL_START     34
-#define TAIL_END       39
+#define LEFT_END       30     // 31 LEDs
+#define NOSE_START     31
+#define NOSE_END       39     // 9 LEDs
 #define RIGHT_START    40
-#define RIGHT_END      73
-#define NOSE_START     74
-#define NOSE_END       83
-static_assert(NOSE_END < NUM_LEDS, "Zone ranges must fit inside NUM_LEDS");
+#define RIGHT_END      71     // 32 LEDs
+#define TAIL_N          4     // LEDs per side that count as the tail
+#define TAIL_L_START    0
+#define TAIL_L_END     (TAIL_N - 1)
+#define TAIL_R_START   (RIGHT_END - TAIL_N + 1)
+#define TAIL_R_END      RIGHT_END
+static_assert(RIGHT_END < NUM_LEDS, "Zone ranges must fit inside NUM_LEDS");
 #define NOSE_C ((NOSE_START + NOSE_END) / 2)   // middle LED of the nose
-#define TAIL_C ((TAIL_START + TAIL_END) / 2)   // middle LED of the tail
+#define TAIL_C 0                                // tail center (wraps between last and first LED)
 
 // ---- Sensor orientation ----
 // Lean is measured from gravity along one axis. That axis must point ACROSS the board
@@ -95,7 +100,7 @@ static_assert(NOSE_END < NUM_LEDS, "Zone ranges must fit inside NUM_LEDS");
 enum Mode {
   MODE_RIDE, MODE_CARVE, MODE_AIR, MODE_PARTY,
   MODE_FIRE, MODE_REDBLUE, MODE_ROAD, MODE_STARS,
-  hlMODE_OCEAN, MODE_AURORA, MODE_METER, MODE_STORM,
+  MODE_OCEAN, MODE_AURORA, MODE_METER, MODE_STORM,
   MODE_COLOR,
   NUM_MODES
 };
@@ -135,6 +140,11 @@ static inline int circDist(int a, int b) {
 
 static void fillZone(int a, int b, const CRGB &c) {
   for (int i = a; i <= b; i++) leds[i] = c;
+}
+
+static void fillTail(const CRGB &c) {
+  fillZone(TAIL_L_START, TAIL_L_END, c);
+  fillZone(TAIL_R_START, TAIL_R_END, c);
 }
 
 // ---------- Sensor ----------
@@ -268,13 +278,13 @@ void renderCarve() {
   fillZone(RIGHT_START, RIGHT_END, carveColor(rightL));
   CRGB ends = carveColor((leftL > rightL ? leftL : rightL) * 0.4f);
   fillZone(NOSE_START, NOSE_END, ends);
-  fillZone(TAIL_START, TAIL_END, ends);
+  fillTail(ends);
 }
 
 void fxLanding(uint32_t now) {
   uint32_t el = now - landTime;
   int noseC = (NOSE_START + NOSE_END) / 2;
-  int tailC = (TAIL_START + TAIL_END) / 2;
+  int tailC = TAIL_C;
   float p = (float)el * (NUM_LEDS / 4.0f) / LAND_FX_MS;   // ring radius in LEDs
   float fade = 1.0f - (float)el / LAND_FX_MS;
   uint8_t hue = (uint8_t)constrain((int)(airtimeMs / 4), 0, 200);  // longer air = different color
@@ -347,7 +357,7 @@ void renderRedBlue(uint32_t now) {
   if (flash) {
     fillZone(leftPhase ? LEFT_START : RIGHT_START, leftPhase ? LEFT_END : RIGHT_END, c);
     fillZone(NOSE_START, NOSE_END, c);
-    fillZone(TAIL_START, TAIL_END, c);
+    fillTail(c);
   }
 }
 
@@ -357,10 +367,10 @@ void renderRoad(uint32_t now) {
   fillZone(NOSE_START, NOSE_END, CRGB(220, 220, 200));
   bool brake = longG < -BRAKE_G;
   bool hard  = longG < -2 * BRAKE_G;
-  uint8_t v = 70;
+  uint8_t v = 150;
   if (brake) v = 255;
   if (hard && ((now / 60) % 2)) v = 0;                    // strobe on hard braking
-  fillZone(TAIL_START, TAIL_END, CRGB(v, 0, 0));
+  fillTail(CRGB(v, 0, 0));
 }
 
 // STARS: random twinkles, more of them the faster you go
